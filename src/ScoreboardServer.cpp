@@ -79,6 +79,17 @@ void ScoreboardServer::start() {
     svr.listen("0.0.0.0", 8080);
 }
 
+void ScoreboardServer::sendError(httplib::Response& res, int status, const std::string& message) {
+    std::string escaped;
+    escaped.reserve(message.size());
+    for (char c : message) {
+        if (c == '"' || c == '\\') escaped.push_back('\\');
+        escaped.push_back(c);
+    }
+    res.status = status;
+    res.set_content("{\"error\":\"" + escaped + "\"}", "application/json");
+}
+
 void ScoreboardServer::setupRoutes() {
     // Serve static files
     svr.set_mount_point("/", publicDir);
@@ -132,7 +143,6 @@ void ScoreboardServer::setupRoutes() {
     });
 
     svr.Post("/start", [this](const httplib::Request& req, httplib::Response& res) {
-        lock_guard<mutex> lock(matchMutex);
         // Using query parameters or body parameters via httplib helper
         string sport = req.get_param_value("sport");
         string t1 = req.get_param_value("team1");
@@ -140,6 +150,16 @@ void ScoreboardServer::setupRoutes() {
         string tossWin = req.get_param_value("tossWin");
         string choice = req.get_param_value("choice");
 
+        if (sport != "Cricket" && sport != "Football" && sport != "Basketball" && sport != "Badminton") {
+            sendError(res, 400, "Invalid sport. Must be Cricket, Football, Basketball, or Badminton.");
+            return;
+        }
+        if (t1.empty() || t2.empty()) {
+            sendError(res, 400, "Missing required fields: team1 and team2.");
+            return;
+        }
+
+        lock_guard<mutex> lock(matchMutex);
         if (currentSport) {
             // Archive previous game if not already archived
             if (!currentSport->isArchived()) {
@@ -164,80 +184,94 @@ void ScoreboardServer::setupRoutes() {
         else if (sport == "Football") currentSport = make_unique<Football>(t1, t2);
         else if (sport == "Basketball") currentSport = make_unique<Basketball>(t1, t2);
         else if (sport == "Badminton") currentSport = make_unique<Badminton>(t1, t2);
-        else {
-            res.status = 400;
-            res.set_content("Invalid Sport", "text/plain");
-            return;
-        }
+
         clearHistory();
-        res.set_content("Game Started", "text/plain");
+        res.set_content("{\"status\":\"started\",\"sport\":\"" + sport + "\"}", "application/json");
     });
 
     // Endpoint for Finish Innings (Next Phase)
     svr.Post("/nextphase", [this](const httplib::Request&, httplib::Response& res) {
         lock_guard<mutex> lock(matchMutex);
-        if (currentSport && currentSport->getName() == "Cricket" && currentSport->getWinner().empty() && !currentSport->isAbandoned()) {
-            // We assume Cricket because only Cricket uses phases currently
-            // Ideally use dynamic_cast but unique_ptr<Sport> needs RTTI and we have it.
-            // But let's just create nextPhase in base class
-            string status = currentSport->getStatus(); // Check if innings 1
-            auto previous = currentSport->clone();
 
-            currentSport->nextPhase();
-
-            if (previous->getJson() != currentSport->getJson()) {
-                    recordAction(move(previous));
-            }
-            res.set_content("{\"status\":\"ok\"}", "application/json");
-        } else {
-            res.set_content("{\"status\":\"error\"}", "application/json");
+        if (!currentSport) {
+            sendError(res, 404, "No active game");
+            return;
         }
+        if (currentSport->getName() != "Cricket" || !currentSport->getWinner().empty() || currentSport->isAbandoned()) {
+            sendError(res, 409, "Cannot advance phase for the current game state");
+            return;
+        }
+
+        // Preserve the current state so the phase change can be undone
+        auto previous = currentSport->clone();
+
+        currentSport->nextPhase();
+
+        if (previous->getJson() != currentSport->getJson()) {
+            recordAction(move(previous));
+        }
+        res.set_content("{\"status\":\"ok\"}", "application/json");
     });
 
-   svr.Post("/update", [this](const httplib::Request& req, httplib::Response& res) {
-        lock_guard<mutex> lock(matchMutex);
-        if (!currentSport) {
-            res.status = 400;
-            res.set_content("No active game", "text/plain");
-            return;
-        }
-        if (currentSport->isArchived() || currentSport->isAbandoned()) {
-            res.status = 409;
-            res.set_content("Match already finalized", "text/plain");
-            return;
-        }
+    svr.Post("/update", [this](const httplib::Request& req, httplib::Response& res) {
         string team = req.get_param_value("team");
         string pts = req.get_param_value("points");
-        try {
-            int points = stoi(pts);
-
-            // Preserve the current state
-            auto previous = currentSport->clone();
-
-            // Perform the scoring operation
-            currentSport->updateScore(team, points);
-
-            // Save history only if the state changed
-            if (previous->getJson() != currentSport->getJson()) {
-                recordAction(move(previous));
-            }
-
-            // Real-time archiving if game ends
-            if (!currentSport->getWinner().empty() && !currentSport->isArchived()) {
-                ArchiveManager::writeCSV(
-                    currentSport->getName(),
-                    currentSport->getTeamName(1), currentSport->getScore(1),
-                    currentSport->getTeamName(2), currentSport->getScore(2),
-                    "Completed"
-                );
-                currentSport->setArchived();
-            }
-
-            res.set_content(getStateJson(), "application/json");
-        } catch (...) {
-            res.status = 400;
-            res.set_content("Invalid Input", "text/plain");
+        if (team.empty() || pts.empty()) {
+            sendError(res, 400, "Missing required fields: team and points.");
+            return;
         }
+
+        int points = 0;
+        try {
+            size_t parsedChars = 0;
+            points = stoi(pts, &parsedChars);
+            if (parsedChars != pts.size()) {
+                sendError(res, 400, "Invalid points value: must be an integer.");
+                return;
+            }
+        } catch (...) {
+            sendError(res, 400, "Invalid points value: must be an integer.");
+            return;
+        }
+
+        if (points < 0) {
+            sendError(res, 400, "Invalid points value: score cannot be negative.");
+            return;
+        }
+
+        lock_guard<mutex> lock(matchMutex);
+        if (!currentSport) {
+            sendError(res, 404, "No active game");
+            return;
+        }
+        if (currentSport->isArchived() || currentSport->isAbandoned() || !currentSport->getWinner().empty()) {
+            sendError(res, 409, "Cannot update score: game has already ended");
+            return;
+        }
+
+        // Preserve the current state
+        auto previous = currentSport->clone();
+
+        // Perform the scoring operation
+        currentSport->updateScore(team, points);
+
+        // Save history only if the state changed
+        if (previous->getJson() != currentSport->getJson()) {
+            recordAction(move(previous));
+        }
+
+        // Real-time archiving if game ends
+        if (!currentSport->getWinner().empty() && !currentSport->isArchived()) {
+            ArchiveManager::writeCSV(
+                currentSport->getName(),
+                currentSport->getTeamName(1), currentSport->getScore(1),
+                currentSport->getTeamName(2), currentSport->getScore(2),
+                "Completed"
+            );
+            currentSport->setArchived();
+        }
+
+        res.set_content(getStateJson(), "application/json");
     });
 
     svr.Post("/undo", [this](const httplib::Request&, httplib::Response& res) {
@@ -272,7 +306,6 @@ void ScoreboardServer::setupRoutes() {
         res.set_content(getStateJson(), "application/json");
     });
 }
-
 string ScoreboardServer::getParam(const string& body, const string& key) {
     // Very basic parsing for url-encoded or JSON body
     // Assuming url-encoded: key=value&key2=value2

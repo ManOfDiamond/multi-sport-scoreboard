@@ -25,7 +25,6 @@ class ScoreboardServer {
     mutex matchMutex;
     // Absolute path to the public/ directory, resolved relative to the executable.
     string publicDir;
-
 public:
     ScoreboardServer();
     void start();
@@ -33,6 +32,7 @@ public:
 private:
     void setupRoutes();
     string getParam(const string& body, const string& key);
+    void sendError(httplib::Response& res, int status, const std::string& message);
     void recordAction(unique_ptr<Sport> previous);
     bool undoLastAction();
     bool redoLastAction();
