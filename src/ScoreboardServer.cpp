@@ -122,6 +122,7 @@ void ScoreboardServer::setupRoutes() {
         lock_guard<mutex> lock(matchMutex);
         if (currentSport && !currentSport->isAbandoned() && currentSport->getWinner().empty()) {
             currentSport->abandon();
+            if (auto* c = currentSport->clock()) c->pause();
             if (!currentSport->isArchived()) {
                 ArchiveManager::writeCSV(
                     currentSport->getName(),
@@ -259,7 +260,9 @@ void ScoreboardServer::setupRoutes() {
         if (previous->getJson() != currentSport->getJson()) {
             recordAction(move(previous));
         }
-
+        if (!currentSport->getWinner().empty()) {
+            if (auto* c = currentSport->clock()) c->pause();
+        }
         // Real-time archiving if game ends
         if (!currentSport->getWinner().empty() && !currentSport->isArchived()) {
             ArchiveManager::writeCSV(
@@ -305,6 +308,39 @@ void ScoreboardServer::setupRoutes() {
 
         res.set_content(getStateJson(), "application/json");
     });
+        svr.Post("/clock", [this](const httplib::Request& req, httplib::Response& res) {
+        string action = req.get_param_value("action");
+        lock_guard<mutex> lock(matchMutex);
+
+        if (!currentSport) {
+            sendError(res, 404, "No active game");
+            return;
+        }
+        MatchClock* c = currentSport->clock();
+        if (!c || currentSport->isArchived() || currentSport->isAbandoned()
+               || !currentSport->getWinner().empty()) {
+            sendError(res, 409, "Clock is not available for the current game");
+            return;
+        }
+
+        if (action == "start" || action == "resume") c->start();
+        else if (action == "pause") c->pause();
+        else if (action == "reset") c->reset();
+        else if (action == "next") {
+            // Football stops at 4 (2 halves + 2 extra time); basketball overtimes can repeat
+            if (currentSport->getName() == "Football" && c->getPeriod() >= 4) {
+                sendError(res, 409, "Already in the last period");
+                return;
+            }
+            c->nextPeriod();
+        }
+        else {
+            sendError(res, 400, "Invalid action. Use start, pause, resume, reset or next.");
+            return;
+        }
+
+        res.set_content(getStateJson(), "application/json");
+    });
 }
 string ScoreboardServer::getParam(const string& body, const string& key) {
     // Very basic parsing for url-encoded or JSON body
@@ -330,6 +366,7 @@ bool ScoreboardServer::undoLastAction() {
     if (!currentSport || undoStack.empty()) {
         return false;
     }
+    if (auto* c = currentSport->clock()) *undoStack.top()->clock() = *c;
     redoStack.push(move(currentSport));
     currentSport = move(undoStack.top());
     undoStack.pop();
@@ -340,6 +377,7 @@ bool ScoreboardServer::redoLastAction() {
     if (!currentSport || redoStack.empty()) {
         return false;
     }
+    if (auto* c = currentSport->clock()) *redoStack.top()->clock() = *c;
     undoStack.push(move(currentSport));
     currentSport = move(redoStack.top());
     redoStack.pop();
@@ -375,6 +413,18 @@ string ScoreboardServer::getStateJson() const {
     json += ",\"canRedo\":";
     json += canRedo ? "true" : "false";
 
+        if (MatchClock* c = currentSport->clock()) {
+        long long elapsed = c->elapsed().count();
+        // Basketball stops at zero; football runs on into stoppage time
+        if (currentSport->getName() == "Basketball" && elapsed > currentSport->periodMs()) {
+            elapsed = currentSport->periodMs();
+        }
+        json += ",\"period\":" + to_string(c->getPeriod());
+        json += ",\"elapsedMs\":" + to_string(elapsed);
+        json += ",\"periodMs\":" + to_string(currentSport->periodMs());
+        json += ",\"running\":";
+        json += c->isRunning() ? "true" : "false";
+    }
     json += "}";
 
     return json;
