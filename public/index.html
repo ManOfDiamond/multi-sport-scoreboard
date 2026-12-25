@@ -96,6 +96,16 @@
             <button id="btn-finish-innings" onclick="finishInnings()" style="background: #ff9800; display: none;">Finish Innings</button>
             <button id="btn-newgame" onclick="resetGame()" style="background: #43a047; display: none;">Start New Game</button>
         </div>
+        <div id="match-clock" style="display:none;">
+            <div id="clock-period"></div>
+            <div id="clock-time" style="font-size: 3em; font-weight: bold;">00:00</div>
+            <div id="clock-controls">
+                <button onclick="clockAction('start')">Start / Resume</button>
+                <button onclick="clockAction('pause')">Pause</button>
+                <button onclick="clockAction('reset')">Reset</button>
+                <button onclick="clockAction('next')">Next Period</button>
+            </div>
+        </div>
         <div class="scoreboard">
             <div class="team-panel">
                 <h1 id="t1-name">Team 1</h1>
@@ -192,6 +202,7 @@
             gameInProgress = true;
             
             renderControls();
+            pollScore();
             
             // Clear any old banner
             const banner = document.getElementById('winner-banner');
@@ -279,6 +290,67 @@
             await pollScore();
         }
 
+        let clockState = null;
+
+        function syncClock(data) {
+            const hasClock = data.period !== undefined;
+            clockState = hasClock ? { ...data, receivedAt: performance.now() } : null;
+            document.getElementById('match-clock').style.display = hasClock ? 'block' : 'none';
+            const ended = data.abandoned || !!data.winner;
+            document.querySelectorAll('#clock-controls button').forEach(b => b.disabled = ended);
+            drawClock();
+        }
+
+        function drawClock() {
+            if (!clockState) return;
+            const c = clockState;
+            const basketball = c.sport === 'Basketball';
+            // Server time plus the time since we received it (never the viewer's wall clock)
+            let ms = c.elapsedMs + (c.running ? performance.now() - c.receivedAt : 0);
+            if (basketball) ms = Math.max(0, c.periodMs - ms); // count down
+            const total = basketball ? Math.ceil(ms / 1000) : Math.floor(ms / 1000);
+            const mm = String(Math.floor(total / 60)).padStart(2, '0');
+            const ss = String(total % 60).padStart(2, '0');
+            document.getElementById('clock-time').innerText = `${mm}:${ss}`;
+
+            const p = c.period;
+            document.getElementById('clock-period').innerText = basketball
+                ? (p <= 4 ? `Quarter ${p}` : `Overtime ${p - 4}`)
+                : (p <= 2 ? `Half ${p}` : `Extra Time ${p - 2}`);
+        }
+
+        async function clockAction(action) {
+            if ((action === 'reset' || action === 'next') && !confirm('Reset the clock for this action?')) return;
+            await fetch('/clock?action=' + action, { method: 'POST' });
+            pollScore();
+        }
+
+        // Show a match that was started in another tab
+        function joinGame(data) {
+            const ended = data.abandoned || !!data.winner || !!data.result;
+            const same = gameInProgress && data.sport === currentSport
+                && data.team1 === team1Name && data.team2 === team2Name;
+            if (ended || same) return;
+
+            gameInProgress = false; // lets setSport switch tabs
+            setSport(data.sport);
+            team1Name = data.team1;
+            team2Name = data.team2;
+            gameInProgress = true;
+
+            document.getElementById('game-setup').style.display = 'none';
+            document.getElementById('active-game').style.display = 'block';
+            document.getElementById('sport-title').innerText = data.sport;
+            document.getElementById('t1-name').innerText = team1Name;
+            document.getElementById('t2-name').innerText = team2Name;
+            document.getElementById('btn-abandon').style.display = 'inline-block';
+            document.getElementById('btn-newgame').style.display = 'none';
+            document.getElementById('btn-finish-innings').style.display =
+                data.sport === 'Cricket' ? 'inline-block' : 'none';
+            document.getElementById('winner-banner')?.remove();
+            renderControls();
+        }
+
         async function pollScore() {
             try {
                 const res = await fetch('/scores');
@@ -286,6 +358,11 @@
 
                 // If backend has no sport, do nothing
                 if(!data.sport) return;
+
+                joinGame(data);
+                // A finished match we are not viewing should not reopen the game screen
+                if (document.getElementById('active-game').style.display !== 'block') return;
+                syncClock(data);
 
                 document.getElementById('undo-btn').disabled = !data.canUndo;
                 document.getElementById('redo-btn').disabled = !data.canRedo;
@@ -356,13 +433,13 @@
         }
 
         setInterval(() => {
-            if(gameInProgress || document.getElementById('active-game').style.display === 'block') {
-                pollScore();
-            }
+            pollScore();
             loadHistory();
         }, 2000);
 
+        setInterval(drawClock, 200);
         loadHistory();
+        pollScore();
     </script>
 </body>
 </html>
