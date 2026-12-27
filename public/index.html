@@ -83,6 +83,22 @@
                 <option value="Bowl">Bowl</option>
             </select>
         </div>
+        <div id="football-setup" style="display:none; text-align: left; margin-top: 10px; background: #2d2d2d; padding: 10px; border-radius: 4px;">
+            <label for="fb-minutes">Half length</label>
+            <select id="fb-minutes" style="width: 100%; padding: 8px; margin: 5px 0;"><option value="45" selected>45 minutes</option><option value="40">40 minutes</option><option value="35">35 minutes</option><option value="30">30 minutes</option><option value="25">25 minutes</option><option value="20">20 minutes</option></select>
+            <label for="fb-extra">Extra time (two halves)</label>
+            <select id="fb-extra" style="width: 100%; padding: 8px; margin: 5px 0;"><option value="0">None</option><option value="15" selected>15 minutes</option><option value="10">10 minutes</option><option value="5">5 minutes</option></select>
+        </div>
+        <div id="basketball-setup" style="display:none; text-align: left; margin-top: 10px; background: #2d2d2d; padding: 10px; border-radius: 4px;">
+            <label for="bb-periods">Format</label>
+            <select id="bb-periods" style="width: 100%; padding: 8px; margin: 5px 0;"><option value="4" selected>4 quarters</option><option value="2">2 halves</option></select>
+            <label for="bb-minutes">Quarter or half length</label>
+            <select id="bb-minutes" style="width: 100%; padding: 8px; margin: 5px 0;"><option value="12">12 minutes</option><option value="10" selected>10 minutes</option><option value="8">8 minutes</option><option value="6">6 minutes</option><option value="20">20 minutes</option></select>
+            <label for="bb-extra">Overtime length</label>
+            <select id="bb-extra" style="width: 100%; padding: 8px; margin: 5px 0;"><option value="5" selected>5 minutes</option><option value="3">3 minutes</option></select>
+            <label for="bb-shot">Shot clock</label>
+            <select id="bb-shot" style="width: 100%; padding: 8px; margin: 5px 0;"><option value="24" selected>24 seconds</option><option value="30">30 seconds</option></select>
+        </div>
         <button onclick="startGame()">Start Game</button>
     </div>
 
@@ -105,6 +121,14 @@
                 <button onclick="clockAction('reset')">Reset</button>
                 <button onclick="clockAction('next')">Next Period</button>
             </div>
+        </div>
+        <div id="shot-clock" style="display:none; margin-bottom: 20px;">
+            <div>Shot clock</div>
+            <div id="shot-time" style="font-size: 2.5em; font-weight: bold; color: #ff9800;">24</div>
+            <button onclick="shotAction('start')">Start shot clock</button>
+            <button onclick="shotAction('pause')">Pause shot clock</button>
+            <button id="shot-full" onclick="shotAction('reset')">Reset to 24</button>
+            <button onclick="shotAction('reset', 14)">Reset to 14</button>
         </div>
         <div class="scoreboard">
             <div class="team-panel">
@@ -151,6 +175,9 @@
                 if (btn.innerText === sport) btn.classList.add('active');
             });
             
+            document.getElementById('football-setup').style.display = sport === 'Football' ? 'block' : 'none';
+            document.getElementById('basketball-setup').style.display = sport === 'Basketball' ? 'block' : 'none';
+
             // Show/Hide Toss for Cricket
             if (sport === 'Cricket') {
                 document.getElementById('cricket-toss').style.display = 'block';
@@ -178,7 +205,16 @@
                 url += `&tossWin=${encodeURIComponent(winnerName)}&choice=${choice}`;
             }
 
-            await fetch(url, { method: 'POST' });
+            const value = id => document.getElementById(id).value;
+            if (currentSport === 'Football') {
+                url += `&periodMinutes=${value('fb-minutes')}&extraMinutes=${value('fb-extra')}`;
+            } else if (currentSport === 'Basketball') {
+                url += `&periods=${value('bb-periods')}&periodMinutes=${value('bb-minutes')}`
+                     + `&extraMinutes=${value('bb-extra')}&shotSeconds=${value('bb-shot')}`;
+            }
+
+            const res = await fetch(url, { method: 'POST' });
+            if (!res.ok) { alert('Could not start the game'); return; }
             
             document.getElementById('game-setup').style.display = 'none';
             document.getElementById('active-game').style.display = 'block';
@@ -296,8 +332,11 @@
             const hasClock = data.period !== undefined;
             clockState = hasClock ? { ...data, receivedAt: performance.now() } : null;
             document.getElementById('match-clock').style.display = hasClock ? 'block' : 'none';
+            const hasShot = data.shotMs !== undefined;
+            document.getElementById('shot-clock').style.display = hasShot ? 'block' : 'none';
+            if (hasShot) document.getElementById('shot-full').innerText = `Reset to ${data.shotSeconds}`;
             const ended = data.abandoned || !!data.winner;
-            document.querySelectorAll('#clock-controls button').forEach(b => b.disabled = ended);
+            document.querySelectorAll('#clock-controls button, #shot-clock button').forEach(b => b.disabled = ended);
             drawClock();
         }
 
@@ -306,23 +345,36 @@
             const c = clockState;
             const basketball = c.sport === 'Basketball';
             // Server time plus the time since we received it (never the viewer's wall clock)
-            let ms = c.elapsedMs + (c.running ? performance.now() - c.receivedAt : 0);
+            const since = performance.now() - c.receivedAt;
+            let ms = c.elapsedMs + (c.running ? since : 0);
             if (basketball) ms = Math.max(0, c.periodMs - ms); // count down
             const total = basketball ? Math.ceil(ms / 1000) : Math.floor(ms / 1000);
             const mm = String(Math.floor(total / 60)).padStart(2, '0');
             const ss = String(total % 60).padStart(2, '0');
             document.getElementById('clock-time').innerText = `${mm}:${ss}`;
 
+            if (c.shotMs !== undefined) {
+                // The shot clock cannot run past the end of the period
+                const used = c.running ? Math.min(since, c.periodMs - c.elapsedMs) : since;
+                const left = Math.max(0, c.shotMs - (c.shotRunning ? used : 0));
+                document.getElementById('shot-time').innerText = Math.ceil(left / 1000);
+            }
+
             const p = c.period;
-            document.getElementById('clock-period').innerText = basketball
-                ? (p <= 4 ? `Quarter ${p}` : `Overtime ${p - 4}`)
-                : (p <= 2 ? `Half ${p}` : `Extra Time ${p - 2}`);
+            const regular = basketball ? (c.periods === 4 ? 'Quarter' : 'Half') : 'Half';
+            const extra = basketball ? 'Overtime' : 'Extra Time';
+            document.getElementById('clock-period').innerText =
+                p <= c.periods ? `${regular} ${p}` : `${extra} ${p - c.periods}`;
         }
 
         async function clockAction(action) {
             if ((action === 'reset' || action === 'next') && !confirm('Reset the clock for this action?')) return;
             await fetch('/clock?action=' + action, { method: 'POST' });
-            pollScore();
+        }
+
+        async function shotAction(action, seconds) {
+            const extra = seconds ? '&seconds=' + seconds : '';
+            await fetch(`/shotclock?action=${action}${extra}`, { method: 'POST' });
         }
 
         // Show a match that was started in another tab
@@ -354,8 +406,11 @@
         async function pollScore() {
             try {
                 const res = await fetch('/scores');
-                const data = await res.json();
+                applyState(await res.json());
+            } catch(e) { console.error(e); }
+        }
 
+        function applyState(data) {
                 // If backend has no sport, do nothing
                 if(!data.sport) return;
 
@@ -411,7 +466,6 @@
                         }
                     }
                 }
-            } catch(e) { console.error(e); }
         }
 
         function showBanner(text) {
@@ -432,8 +486,22 @@
             body.innerHTML = data.map(r => `<tr><td>${r.sport}</td><td>${r.team1}</td><td>${r.score1}</td><td>${r.team2}</td><td>${r.score2}</td><td>${r.remark || ''}</td></tr>`).join('');
         }
 
+        // The server pushes every change. Hidden tabs disconnect, because browsers
+        // allow only about six open connections to one server.
+        let events = null;
+        function connectEvents() {
+            events?.close();
+            events = null;
+            if (document.hidden) return;
+            events = new EventSource('/events');
+            events.onmessage = e => applyState(JSON.parse(e.data));
+        }
+        document.addEventListener('visibilitychange', connectEvents);
+        connectEvents();
+
         setInterval(() => {
-            pollScore();
+            // Polling is only a fallback while the live connection is down
+            if (!events || events.readyState !== EventSource.OPEN) pollScore();
             loadHistory();
         }, 2000);
 

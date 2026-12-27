@@ -14,6 +14,9 @@
 #include <string>
 #include <stack>
 #include <mutex>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 
 using namespace std;
 
@@ -23,6 +26,10 @@ class ScoreboardServer {
     stack<unique_ptr<Sport>> undoStack;
     stack<unique_ptr<Sport>> redoStack;
     mutex matchMutex;
+    // Live updates: /events streams wait here until the match changes
+    condition_variable stateChanged;
+    uint64_t stateVersion = 0;
+    atomic<int> listeners{0};
     // Absolute path to the public/ directory, resolved relative to the executable.
     string publicDir;
 public:
@@ -38,6 +45,7 @@ private:
     bool redoLastAction();
     void clearHistory();
     string getStateJson() const;
+    void publish();
 };
 
 #endif

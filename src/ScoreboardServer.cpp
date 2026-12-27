@@ -90,7 +90,59 @@ void ScoreboardServer::sendError(httplib::Response& res, int status, const std::
     res.set_content("{\"error\":\"" + escaped + "\"}", "application/json");
 }
 
+static const int MAX_LISTENERS = 32;
+
+// Reads an optional whole-number parameter; false if present but not in [low, high]
+static bool readInt(const httplib::Request& req, const char* key, int low, int high, int& value) {
+    if (!req.has_param(key)) return true;
+    string text = req.get_param_value(key);
+    if (text.empty() || text.size() > 3 || text.find_first_not_of("0123456789") != string::npos) return false;
+    value = stoi(text);
+    return value >= low && value <= high;
+}
+
+void ScoreboardServer::publish() {
+    {
+        lock_guard<mutex> lock(matchMutex);
+        ++stateVersion;
+    }
+    stateChanged.notify_all();
+}
+
 void ScoreboardServer::setupRoutes() {
+    // Each open /events stream holds a worker thread, so allow the pool to grow
+    svr.new_task_queue = [] { return new httplib::ThreadPool(8, MAX_LISTENERS + 32); };
+
+    // Every successful change is pushed to all viewers
+    svr.set_post_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+        if (res.status < 400 && (req.method == "POST" || req.path == "/abandon")) publish();
+    });
+
+    svr.Get("/events", [this](const httplib::Request&, httplib::Response& res) {
+        if (listeners.fetch_add(1) >= MAX_LISTENERS) {
+            --listeners;
+            sendError(res, 503, "Too many live viewers");
+            return;
+        }
+        auto seen = make_shared<uint64_t>(UINT64_MAX);  // send the current state at once
+        res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream",
+            [this, seen](size_t, httplib::DataSink& sink) {
+                string message = ": ping\n\n";  // detects closed tabs
+                {
+                    unique_lock<mutex> lock(matchMutex);
+                    stateChanged.wait_for(lock, std::chrono::seconds(1),
+                                          [&] { return stateVersion != *seen; });
+                    if (stateVersion != *seen) {
+                        *seen = stateVersion;
+                        message = "data: " + getStateJson() + "\n\n";
+                    }
+                }
+                return sink.write(message.data(), message.size());
+            },
+            [this](bool) { --listeners; });
+    });
+
     // Serve static files
     svr.set_mount_point("/", publicDir);
 
@@ -160,6 +212,26 @@ void ScoreboardServer::setupRoutes() {
             return;
         }
 
+        unique_ptr<Sport> timed;
+        if (sport == "Football") timed = make_unique<Football>(t1, t2);
+        else if (sport == "Basketball") timed = make_unique<Basketball>(t1, t2);
+
+        if (timed) {
+            ClockConfig setup = timed->clock()->getConfig();
+            bool basketball = sport == "Basketball";
+            bool valid = readInt(req, "periodMinutes", 1, 60, setup.minutes)
+                      && readInt(req, "extraMinutes", basketball ? 1 : 0, 30, setup.extraMinutes);
+            if (basketball) {
+                valid = valid && readInt(req, "periods", 2, 4, setup.periods) && setup.periods != 3
+                              && readInt(req, "shotSeconds", 14, 35, setup.shotSeconds);
+            }
+            if (!valid) {
+                sendError(res, 400, "Invalid period setup.");
+                return;
+            }
+            timed->clock()->configure(setup);
+        }
+
         lock_guard<mutex> lock(matchMutex);
         if (currentSport) {
             // Archive previous game if not already archived
@@ -182,8 +254,7 @@ void ScoreboardServer::setupRoutes() {
             c->setToss(tossWin, choice);
             currentSport = move(c);
         }
-        else if (sport == "Football") currentSport = make_unique<Football>(t1, t2);
-        else if (sport == "Basketball") currentSport = make_unique<Basketball>(t1, t2);
+        else if (timed) currentSport = move(timed);
         else if (sport == "Badminton") currentSport = make_unique<Badminton>(t1, t2);
 
         clearHistory();
@@ -327,15 +398,41 @@ void ScoreboardServer::setupRoutes() {
         else if (action == "pause") c->pause();
         else if (action == "reset") c->reset();
         else if (action == "next") {
-            // Football stops at 4 (2 halves + 2 extra time); basketball overtimes can repeat
-            if (currentSport->getName() == "Football" && c->getPeriod() >= 4) {
+            if (!c->nextPeriod()) {
                 sendError(res, 409, "Already in the last period");
                 return;
             }
-            c->nextPeriod();
         }
         else {
             sendError(res, 400, "Invalid action. Use start, pause, resume, reset or next.");
+            return;
+        }
+
+        res.set_content(getStateJson(), "application/json");
+    });
+
+    svr.Post("/shotclock", [this](const httplib::Request& req, httplib::Response& res) {
+        string action = req.get_param_value("action");
+        int seconds = 24;
+        lock_guard<mutex> lock(matchMutex);
+
+        MatchClock* c = currentSport ? currentSport->clock() : nullptr;
+        if (!c || !c->hasShotClock() || currentSport->isArchived() || currentSport->isAbandoned()
+               || !currentSport->getWinner().empty()) {
+            sendError(res, 409, "Shot clock is not available for the current game");
+            return;
+        }
+        seconds = c->getConfig().shotSeconds;
+        if (!readInt(req, "seconds", 1, 35, seconds)) {
+            sendError(res, 400, "Invalid seconds value.");
+            return;
+        }
+
+        if (action == "start") c->startShot();
+        else if (action == "pause") c->pauseShot();
+        else if (action == "reset") c->resetShot(seconds);
+        else {
+            sendError(res, 400, "Invalid action. Use start, pause or reset.");
             return;
         }
 
@@ -413,18 +510,28 @@ string ScoreboardServer::getStateJson() const {
     json += ",\"canRedo\":";
     json += canRedo ? "true" : "false";
 
-        if (MatchClock* c = currentSport->clock()) {
-        long long elapsed = c->elapsed().count();
-        // Basketball stops at zero; football runs on into stoppage time
-        if (currentSport->getName() == "Basketball" && elapsed > currentSport->periodMs()) {
-            elapsed = currentSport->periodMs();
+    if (MatchClock* c = currentSport->clock()) {
+        auto now = MatchClock::Steady::now();
+        c->settle(now);
+        const ClockConfig& setup = c->getConfig();
+        auto number = [&](const char* key, long long value) {
+            json += string(",\"") + key + "\":" + to_string(value);
+        };
+        auto flag = [&](const char* key, bool value) {
+            json += string(",\"") + key + "\":" + (value ? "true" : "false");
+        };
+        number("period", c->getPeriod());
+        number("periods", setup.periods);
+        number("elapsedMs", c->elapsed(now).count());
+        number("periodMs", c->periodLength().count());
+        flag("running", c->isRunning(now));
+        if (c->hasShotClock()) {
+            number("shotSeconds", setup.shotSeconds);
+            number("shotMs", c->shotRemaining(now).count());
+            flag("shotRunning", c->isShotRunning(now));
         }
-        json += ",\"period\":" + to_string(c->getPeriod());
-        json += ",\"elapsedMs\":" + to_string(elapsed);
-        json += ",\"periodMs\":" + to_string(currentSport->periodMs());
-        json += ",\"running\":";
-        json += c->isRunning() ? "true" : "false";
     }
+
     json += "}";
 
     return json;

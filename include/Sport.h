@@ -5,7 +5,6 @@
 #include <iostream>
 #include <vector>
 #include <memory>
-#include <memory>
 #include "MatchClock.h"   
 
 using namespace std;
@@ -40,7 +39,6 @@ public:
     virtual string getStatus() const { return ""; } // Additional status info
     // Added
     virtual MatchClock* clock() { return nullptr; }
-    virtual long long periodMs() const { return 0; }
 
     // For console debugging
     virtual void displayScore() const;
