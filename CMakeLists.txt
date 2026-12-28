@@ -54,6 +54,7 @@ if(BUILD_TESTING)
             tests/basketball_tests.cpp
             tests/football_tests.cpp
             tests/archivemanager_tests.cpp
+            tests/matchclock_tests.cpp
             src/Sport.cpp
             src/Cricket.cpp
             src/Badminton.cpp

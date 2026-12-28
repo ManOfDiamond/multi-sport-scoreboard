@@ -30,3 +30,7 @@ jobs:
       - name: Run Undo/Redo API regression tests
         timeout-minutes: 2
         run: python tests/undo_redo_api.py build/Release/scoreboard.exe
+
+      - name: Run clock and live update API tests
+        timeout-minutes: 2
+        run: python tests/clock_api.py build/Release/scoreboard.exe
