@@ -428,7 +428,12 @@ void ScoreboardServer::setupRoutes() {
             return;
         }
 
-        if (action == "start") c->startShot();
+        if (action == "start") {
+            if (!c->startShot()) {
+                sendError(res, 409, "Start the game clock first, and reset an expired shot clock");
+                return;
+            }
+        }
         else if (action == "pause") c->pauseShot();
         else if (action == "reset") c->resetShot(seconds);
         else {

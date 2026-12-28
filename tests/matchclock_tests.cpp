@@ -23,6 +23,7 @@ TEST_CASE("No extra time stops after regulation") {
 
 TEST_CASE("Shot clock runs, pauses and resets") {
     MatchClock clock(BASKETBALL);
+    clock.start(at(0));
     clock.startShot(at(0));
     REQUIRE(clock.shotRemaining(at(5)) == Ms{19000});
     clock.pauseShot(at(5));
@@ -54,4 +55,15 @@ TEST_CASE("Both clocks stop when the period ends") {
     REQUIRE_FALSE(clock.isRunning(at(700)));
     REQUIRE(clock.elapsed(at(700)) == Ms{600000});
     REQUIRE(clock.shotRemaining(at(700)) == Ms{14000});
+}
+
+TEST_CASE("Shot clock cannot start while the game clock is paused") {
+    MatchClock clock(BASKETBALL);
+    REQUIRE_FALSE(clock.startShot(at(0)));
+    clock.start(at(1));
+    REQUIRE(clock.startShot(at(1)));
+    clock.pause(at(3));
+    REQUIRE_FALSE(clock.startShot(at(4)));
+    REQUIRE_FALSE(clock.isShotRunning(at(5)));
+    REQUIRE(clock.shotRemaining(at(5)) == Ms{22000});
 }

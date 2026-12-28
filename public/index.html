@@ -125,7 +125,7 @@
         <div id="shot-clock" style="display:none; margin-bottom: 20px;">
             <div>Shot clock</div>
             <div id="shot-time" style="font-size: 2.5em; font-weight: bold; color: #ff9800;">24</div>
-            <button onclick="shotAction('start')">Start shot clock</button>
+            <button id="shot-start" onclick="shotAction('start')">Start shot clock</button>
             <button onclick="shotAction('pause')">Pause shot clock</button>
             <button id="shot-full" onclick="shotAction('reset')">Reset to 24</button>
             <button onclick="shotAction('reset', 14)">Reset to 14</button>
@@ -337,6 +337,7 @@
             if (hasShot) document.getElementById('shot-full').innerText = `Reset to ${data.shotSeconds}`;
             const ended = data.abandoned || !!data.winner;
             document.querySelectorAll('#clock-controls button, #shot-clock button').forEach(b => b.disabled = ended);
+            document.getElementById('shot-start').disabled = ended || !data.running;
             drawClock();
         }
 

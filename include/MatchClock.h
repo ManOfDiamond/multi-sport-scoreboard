@@ -87,9 +87,12 @@ public:
     bool isRunning(Time now = Steady::now()) const { return game.running && !expired(now); }
 
     bool hasShotClock() const { return config.shotSeconds > 0; }
-    void startShot(Time now = Steady::now()) {
+    // The shot clock only starts while the game clock is running
+    bool startShot(Time now = Steady::now()) {
         settle(now);
-        if (!expired(now) && shotRemaining(now) > Ms{0}) shot.start(now);
+        if (!game.running || shotRemaining(now) <= Ms{0}) return false;
+        shot.start(now);
+        return true;
     }
     void pauseShot(Time now = Steady::now()) { settle(now); if (shot.running) shot.pause(now); }
     // Keeps running if it was running, as on a real shot clock
