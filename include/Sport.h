@@ -5,6 +5,7 @@
 #include <iostream>
 #include <vector>
 #include <memory>
+#include "MatchClock.h"   
 
 using namespace std;
 
@@ -36,6 +37,8 @@ public:
     virtual bool isArchived() const { return archived; }
     virtual void nextPhase() {} // For Cricket innings, etc.
     virtual string getStatus() const { return ""; } // Additional status info
+    // Added
+    virtual MatchClock* clock() { return nullptr; }
 
     // For console debugging
     virtual void displayScore() const;
