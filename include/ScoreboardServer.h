@@ -40,6 +40,8 @@ private:
     void setupRoutes();
     string getParam(const string& body, const string& key);
     void sendError(httplib::Response& res, int status, const std::string& message);
+    bool isValidSportFilter(const std::string& sport) const;
+    bool parseMatchId(const std::string& rawId, int& outId) const;
     void recordAction(unique_ptr<Sport> previous);
     bool undoLastAction();
     bool redoLastAction();

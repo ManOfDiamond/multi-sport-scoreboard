@@ -1,4 +1,6 @@
 #include "ScoreboardServer.h"
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <filesystem>
@@ -77,6 +79,34 @@ ScoreboardServer::ScoreboardServer() : currentSport(nullptr) {
 void ScoreboardServer::start() {
     cout << "Server started at http://localhost:8080" << endl;
     svr.listen("0.0.0.0", 8080);
+}
+
+bool ScoreboardServer::isValidSportFilter(const std::string& sport) const {
+    if (sport.empty()) return true;
+    std::string lower = sport;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return lower == "all" || lower == "cricket" || lower == "football" ||
+           lower == "basketball" || lower == "badminton";
+}
+
+bool ScoreboardServer::parseMatchId(const std::string& rawId, int& outId) const {
+    if (rawId.empty()) return false;
+    for (unsigned char c : rawId) {
+        if (!std::isdigit(c)) return false;
+    }
+    try {
+        size_t parsed = 0;
+        int val = std::stoi(rawId, &parsed);
+        if (parsed != rawId.size() || val <= 0) {
+            return false;
+        }
+        outId = val;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void ScoreboardServer::sendError(httplib::Response& res, int status, const std::string& message) {
@@ -190,9 +220,86 @@ void ScoreboardServer::setupRoutes() {
         }
     });
 
-    svr.Get("/history", [this](const httplib::Request&, httplib::Response& res) {
-        lock_guard<mutex> lock(matchMutex);
-        res.set_content(ArchiveManager::readHistory(), "application/json");
+    svr.Get("/history", [this](const httplib::Request& req, httplib::Response& res) {
+        string sport = req.get_param_value("sport");
+        if (!isValidSportFilter(sport)) {
+            sendError(res, 400, "Invalid sport filter. Must be Cricket, Football, Basketball, Badminton, or All.");
+            return;
+        }
+        res.set_content(ArchiveManager::readHistory(sport), "application/json; charset=utf-8");
+    });
+
+    svr.Get("/history/export", [this](const httplib::Request& req, httplib::Response& res) {
+        string format = req.get_param_value("format");
+        string sport = req.get_param_value("sport");
+        std::transform(format.begin(), format.end(), format.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+
+        if (format != "json" && format != "csv") {
+            sendError(res, 400, "Invalid or missing format. Must be json or csv.");
+            return;
+        }
+        if (!isValidSportFilter(sport)) {
+            sendError(res, 400, "Invalid sport filter. Must be Cricket, Football, Basketball, Badminton, or All.");
+            return;
+        }
+
+        vector<ArchivedMatch> matches = ArchiveManager::getArchivedMatches(sport);
+        if (format == "json") {
+            res.set_header("Content-Disposition", "attachment; filename=\"match_history.json\"");
+            res.set_content(ArchiveManager::matchesToJson(matches), "application/json; charset=utf-8");
+        } else {
+            res.set_header("Content-Disposition", "attachment; filename=\"match_history.csv\"");
+            res.set_content(ArchiveManager::matchesToCSV(matches), "text/csv; charset=utf-8");
+        }
+    });
+
+    svr.Get(R"(/history/([^/]+)/export)", [this](const httplib::Request& req, httplib::Response& res) {
+        int id = 0;
+        if (!parseMatchId(req.matches[1], id)) {
+            sendError(res, 400, "Invalid match ID.");
+            return;
+        }
+
+        string format = req.get_param_value("format");
+        std::transform(format.begin(), format.end(), format.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (format != "json" && format != "csv") {
+            sendError(res, 400, "Invalid or missing format. Must be json or csv.");
+            return;
+        }
+
+        ArchivedMatch match;
+        if (!ArchiveManager::getArchivedMatchById(id, match)) {
+            sendError(res, 404, "Match not found.");
+            return;
+        }
+
+        string filename = "match_" + to_string(id) + "." + format;
+        res.set_header("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+        if (format == "json") {
+            res.set_content(ArchiveManager::matchToJson(match), "application/json; charset=utf-8");
+        } else {
+            res.set_content(ArchiveManager::matchesToCSV({match}), "text/csv; charset=utf-8");
+        }
+    });
+
+    svr.Get(R"(/history/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
+        int id = 0;
+        if (!parseMatchId(req.matches[1], id)) {
+            sendError(res, 400, "Invalid match ID.");
+            return;
+        }
+
+        ArchivedMatch match;
+        if (!ArchiveManager::getArchivedMatchById(id, match)) {
+            sendError(res, 404, "Match not found.");
+            return;
+        }
+
+        res.set_content(ArchiveManager::matchToJson(match), "application/json; charset=utf-8");
     });
 
     svr.Post("/start", [this](const httplib::Request& req, httplib::Response& res) {

@@ -246,6 +246,136 @@ TEST_CASE("ArchiveManager: malformed CSV handling - missing columns") {
     REQUIRE((history == "[]" || history.find("[") != string::npos));
 }
 
+TEST_CASE("ArchiveManager: missing archive directory handled gracefully") {
+    ArchiveManagerTestFixture fixture;
+
+    auto matches = ArchiveManager::getArchivedMatches("", "missing_dir/scores.csv");
+    REQUIRE(matches.empty());
+
+    ArchivedMatch m;
+    REQUIRE(!ArchiveManager::getArchivedMatchById(1, m, "missing_dir/scores.csv"));
+}
+
+TEST_CASE("ArchiveManager: empty archive directory handled gracefully") {
+    ArchiveManagerTestFixture fixture;
+
+    create_directory("empty_dir");
+    auto matchesFromDir = ArchiveManager::getArchivedMatches("", "empty_dir");
+    REQUIRE(matchesFromDir.empty());
+
+    auto matchesFromMissingFile = ArchiveManager::getArchivedMatches("", "empty_dir/scores.csv");
+    REQUIRE(matchesFromMissingFile.empty());
+}
+
+TEST_CASE("ArchiveManager: individual match retrieval and sport filtering") {
+    ArchiveManagerTestFixture fixture;
+
+    ArchiveManager::writeCSV("Cricket", "India", 250, "Australia", 240, "India wins");
+    ArchiveManager::writeCSV("Football", "Real Madrid", 3, "Barcelona", 1, "Completed");
+    ArchiveManager::writeCSV("Cricket", "England", 180, "Pakistan", 175, "Completed");
+
+    auto allMatches = ArchiveManager::getArchivedMatches();
+    REQUIRE(allMatches.size() == 3);
+    REQUIRE(allMatches[0].id == 1);
+    REQUIRE(allMatches[1].id == 2);
+    REQUIRE(allMatches[2].id == 3);
+
+    auto cricketMatches = ArchiveManager::getArchivedMatches("Cricket");
+    REQUIRE(cricketMatches.size() == 2);
+    REQUIRE(cricketMatches[0].team1 == "India");
+    REQUIRE(cricketMatches[1].team1 == "England");
+
+    auto basketballMatches = ArchiveManager::getArchivedMatches("Basketball");
+    REQUIRE(basketballMatches.empty());
+
+    ArchivedMatch found;
+    REQUIRE(ArchiveManager::getArchivedMatchById(2, found));
+    REQUIRE(found.sport == "Football");
+    REQUIRE(found.team1 == "Real Madrid");
+    REQUIRE(found.score1 == 3);
+    REQUIRE(found.team2 == "Barcelona");
+    REQUIRE(found.score2 == 1);
+
+    REQUIRE(!ArchiveManager::getArchivedMatchById(99, found));
+    REQUIRE(!ArchiveManager::getArchivedMatchById(0, found));
+    REQUIRE(!ArchiveManager::getArchivedMatchById(-1, found));
+}
+
+TEST_CASE("ArchiveManager: CSV and JSON escaping for special characters") {
+    ArchiveManagerTestFixture fixture;
+
+    ArchiveManager::writeCSV("Basketball", "Team, \"Alpha\"", 21, "O'Brien & Co", 18, "Won, \"fair & square\"");
+
+    auto matches = ArchiveManager::getArchivedMatches();
+    REQUIRE(matches.size() == 1);
+    REQUIRE(matches[0].team1 == "Team, \"Alpha\"");
+    REQUIRE(matches[0].team2 == "O'Brien & Co");
+    REQUIRE(matches[0].remark == "Won, \"fair & square\"");
+
+    string csvExport = ArchiveManager::matchesToCSV(matches);
+    REQUIRE(csvExport.find("ID,Sport,Team 1,Score 1,Team 2,Score 2,Result") != string::npos);
+    REQUIRE(csvExport.find("\"Team, \"\"Alpha\"\"\"") != string::npos);
+    REQUIRE(csvExport.find("\"Won, \"\"fair & square\"\"\"") != string::npos);
+
+    string jsonExport = ArchiveManager::matchesToJson(matches);
+    REQUIRE(jsonExport.find("\\\"Alpha\\\"") != string::npos);
+    REQUIRE(jsonExport.find("\\\"fair & square\\\"") != string::npos);
+}
+
+TEST_CASE("ArchiveManager: empty archive exports") {
+    ArchiveManagerTestFixture fixture;
+
+    vector<ArchivedMatch> empty;
+    REQUIRE(ArchiveManager::matchesToJson(empty) == "[]");
+    REQUIRE(ArchiveManager::matchesToCSV(empty) == "ID,Sport,Team 1,Score 1,Team 2,Score 2,Result\r\n");
+}
+
+TEST_CASE("ArchiveManager: malformed records with non-numeric scores skipped safely") {
+    ArchiveManagerTestFixture fixture;
+
+    ofstream file("scores.csv", ios::app);
+    file << "Cricket,TeamA,not_a_number,TeamB,100,Bad\n";
+    file << "Football,TeamC,2,TeamD,1,Good\n";
+    file.close();
+
+    auto matches = ArchiveManager::getArchivedMatches();
+    REQUIRE(matches.size() == 1);
+    REQUIRE(matches[0].id == 1);
+    REQUIRE(matches[0].sport == "Football");
+}
+
+TEST_CASE("ArchiveManager: concurrent reads and writes do not corrupt data") {
+    ArchiveManagerTestFixture fixture;
+
+    const int numWriters = 4;
+    const int writesPerThread = 10;
+    vector<thread> threads;
+
+    for (int t = 0; t < numWriters; ++t) {
+        threads.emplace_back([t, writesPerThread]() {
+            for (int i = 0; i < writesPerThread; ++i) {
+                ArchiveManager::writeCSV("Football", "Team_" + to_string(t), i, "Opponent", i + 1, "Completed");
+            }
+        });
+    }
+    for (int r = 0; r < 4; ++r) {
+        threads.emplace_back([]() {
+            for (int i = 0; i < 10; ++i) {
+                string json = ArchiveManager::readHistory();
+                REQUIRE(json.front() == '[');
+                REQUIRE(json.back() == ']');
+            }
+        });
+    }
+
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    auto matches = ArchiveManager::getArchivedMatches();
+    REQUIRE(matches.size() == numWriters * writesPerThread);
+}
+
 // The manual cleanup TEST_CASE has been removed — the fixture destructor
 // handles cleanup automatically, even when Catch2 assertions fail.
 // #define CATCH_CONFIG_MAIN has been removed — the CMake target links
