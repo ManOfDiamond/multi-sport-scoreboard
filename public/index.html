@@ -326,8 +326,8 @@
                     <option value="Basketball">Basketball</option>
                     <option value="Badminton">Badminton</option>
                 </select>
-                <a id="export-all-json" class="btn-export" href="/history/export?format=json" download>Export JSON</a>
-                <a id="export-all-csv" class="btn-export" href="/history/export?format=csv" download>Export CSV</a>
+                <a id="export-all-json" class="btn-export" href="/history/export?format=json" download aria-disabled="false" tabindex="0" onclick="return guardExportActivation(event, this)" onkeydown="return guardExportKeydown(event, this)">Export JSON</a>
+                <a id="export-all-csv" class="btn-export" href="/history/export?format=csv" download aria-disabled="false" tabindex="0" onclick="return guardExportActivation(event, this)" onkeydown="return guardExportKeydown(event, this)">Export CSV</a>
                 <button type="button" class="btn-secondary" onclick="closeHistoryView()">Back to Scoreboard</button>
             </div>
         </div>
@@ -397,6 +397,10 @@
         let team2Name = '';
         let gameInProgress = false;
         let historyViewOpen = false;
+        let historyAbortController = null;
+        let historyRequestSeq = 0;
+        let detailsAbortController = null;
+        let detailsRequestSeq = 0;
 
         function escapeHtml(text) {
             if (text === null || text === undefined) return '';
@@ -445,6 +449,12 @@
 
         function closeHistoryView() {
             historyViewOpen = false;
+            if (historyAbortController) {
+                historyAbortController.abort();
+                historyAbortController = null;
+            }
+            historyRequestSeq++;
+            closeMatchDetails();
             document.getElementById('history-view').style.display = 'none';
             document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
             document.querySelectorAll('.tab').forEach(btn => {
@@ -656,14 +666,46 @@
              banner.style.display = 'block';
         }
         
+        function isExportDisabled(el) {
+            return el.classList.contains('disabled') || el.getAttribute('aria-disabled') === 'true';
+        }
+
+        function guardExportActivation(event, el) {
+            if (isExportDisabled(el)) {
+                event.preventDefault();
+                event.stopPropagation();
+                return false;
+            }
+            return true;
+        }
+
+        function guardExportKeydown(event, el) {
+            if ((event.key === 'Enter' || event.key === ' ') && isExportDisabled(el)) {
+                event.preventDefault();
+                event.stopPropagation();
+                return false;
+            }
+            return true;
+        }
+
         function updateExportLinks(sportFilter, hasMatches) {
             const jsonBtn = document.getElementById('export-all-json');
             const csvBtn = document.getElementById('export-all-csv');
             const query = (sportFilter && sportFilter !== 'All') ? `&sport=${encodeURIComponent(sportFilter)}` : '';
             jsonBtn.href = `/history/export?format=json${query}`;
             csvBtn.href = `/history/export?format=csv${query}`;
-            jsonBtn.classList.toggle('disabled', !hasMatches);
-            csvBtn.classList.toggle('disabled', !hasMatches);
+
+            [jsonBtn, csvBtn].forEach(btn => {
+                if (hasMatches) {
+                    btn.classList.remove('disabled');
+                    btn.setAttribute('aria-disabled', 'false');
+                    btn.setAttribute('tabindex', '0');
+                } else {
+                    btn.classList.add('disabled');
+                    btn.setAttribute('aria-disabled', 'true');
+                    btn.setAttribute('tabindex', '-1');
+                }
+            });
         }
 
         function showHistoryState(message, isError = false, showRetry = false) {
@@ -682,6 +724,13 @@
         }
 
         async function loadHistory() {
+            if (historyAbortController) {
+                historyAbortController.abort();
+            }
+            const controller = new AbortController();
+            historyAbortController = controller;
+            const requestSeq = ++historyRequestSeq;
+
             const sportFilter = document.getElementById('history-sport-filter').value;
             showHistoryState('Loading archived matches...');
             updateExportLinks(sportFilter, false);
@@ -690,11 +739,15 @@
                 const url = (sportFilter && sportFilter !== 'All')
                     ? `/history?sport=${encodeURIComponent(sportFilter)}`
                     : '/history';
-                const res = await fetch(url);
+                const res = await fetch(url, { signal: controller.signal });
                 if (!res.ok) {
                     throw new Error(`Failed to load match history (${res.status})`);
                 }
                 const data = await res.json();
+
+                if (controller.signal.aborted || requestSeq !== historyRequestSeq) {
+                    return;
+                }
 
                 if (!Array.isArray(data) || data.length === 0) {
                     if (sportFilter && sportFilter !== 'All') {
@@ -727,12 +780,26 @@
                     </tr>
                 `).join('');
             } catch (err) {
+                if (err.name === 'AbortError' || controller.signal.aborted || requestSeq !== historyRequestSeq) {
+                    return;
+                }
                 console.error(err);
                 showHistoryState('Unable to load archived matches. Please check your connection and try again.', true, true);
+            } finally {
+                if (historyAbortController === controller) {
+                    historyAbortController = null;
+                }
             }
         }
 
         async function viewMatchDetails(id) {
+            if (detailsAbortController) {
+                detailsAbortController.abort();
+            }
+            const controller = new AbortController();
+            detailsAbortController = controller;
+            const requestSeq = ++detailsRequestSeq;
+
             document.getElementById('history-list-container').style.display = 'none';
             const panel = document.getElementById('match-details-panel');
             const stateBox = document.getElementById('details-state-box');
@@ -745,11 +812,15 @@
             stateBox.innerText = 'Loading match details...';
 
             try {
-                const res = await fetch(`/history/${encodeURIComponent(id)}`);
+                const res = await fetch(`/history/${encodeURIComponent(id)}`, { signal: controller.signal });
                 if (!res.ok) {
                     throw new Error(res.status === 404 ? 'Match not found.' : `Error loading match (${res.status})`);
                 }
                 const match = await res.json();
+
+                if (controller.signal.aborted || requestSeq !== detailsRequestSeq) {
+                    return;
+                }
 
                 document.getElementById('details-title').innerText = `${match.sport} Match #${match.id}`;
                 document.getElementById('details-team1').innerText = match.team1;
@@ -766,14 +837,26 @@
                 stateBox.style.display = 'none';
                 content.style.display = 'block';
             } catch (err) {
+                if (err.name === 'AbortError' || controller.signal.aborted || requestSeq !== detailsRequestSeq) {
+                    return;
+                }
                 console.error(err);
                 stateBox.className = 'state-box error';
                 stateBox.innerHTML = `<p style="margin:0 0 12px;">${escapeHtml(err.message)}</p>` +
                     `<button type="button" onclick="viewMatchDetails(${Number(id)})">Retry</button>`;
+            } finally {
+                if (detailsAbortController === controller) {
+                    detailsAbortController = null;
+                }
             }
         }
 
         function closeMatchDetails() {
+            if (detailsAbortController) {
+                detailsAbortController.abort();
+                detailsAbortController = null;
+            }
+            detailsRequestSeq++;
             document.getElementById('match-details-panel').style.display = 'none';
             document.getElementById('history-list-container').style.display = 'block';
         }
